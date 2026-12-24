@@ -109,13 +109,18 @@ def _persist_selected_qubo_result(**kwargs):
     seed = kwargs.pop("seed")
     winner = kwargs.pop("winner")
     test_accuracy = kwargs.pop("test_accuracy")
+    head_fit_time = kwargs.pop("head_fit_time_sec", kwargs.pop("qubo_time_sec", 0.0))
+    kwargs.pop("qubo_time_sec", None)
+    kwargs.pop("end_to_end_training_time_sec", None)
+    kwargs.pop("current_run_total_time_sec", None)
+    kwargs.pop("total_parameter_count", None)
     rows = [{
         "head": "QUBO Binary",
         "validation_accuracy_pct": winner.get("validation_accuracy", 0.0),
         "test_accuracy_pct": test_accuracy,
         "configuration": winner,
-        "head_fit_time_sec": kwargs.pop("qubo_time_sec", 0.0),
-        "head_parameter_count": kwargs.pop("head_parameter_count", 1280),
+        "head_fit_time_sec": head_fit_time,
+        "head_parameter_count": kwargs.pop("head_parameter_count", 1300),
     }]
     return _persist_all_shared_results(seed=seed, rows=rows, winner=winner, **kwargs)
 

@@ -250,20 +250,32 @@ def test_shared_validation_runner_writes_tuning_csv_when_enabled(tmp_path, monke
     rep_dir = tmp_path / "reps"
 
     metadata = build_metadata(
-        train_ds, test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac
+        train_ds,
+        test_ds,
+        seed=seed,
+        epochs=epochs,
+        validation_fraction=val_frac,
+        batch_size=64,
+        learning_rate=0.00003,
+        device="cpu",
     )
     path = representation_path(rep_dir, seed=seed, epochs=epochs, validation_fraction=val_frac)
     indices = metadata["split_indices"]
 
     data = {
-        "H_train": torch.randn(len(indices["train"]), 128),
+        "H_train": torch.randn(len(indices["train"]), 256),
         "y_train": torch.as_tensor([train_ds.targets[i] for i in indices["train"]], dtype=torch.long),
-        "H_validation": torch.randn(len(indices["validation"]), 128),
+        "H_validation": torch.randn(len(indices["validation"]), 256),
         "y_validation": torch.as_tensor([train_ds.targets[i] for i in indices["validation"]], dtype=torch.long),
-        "H_test": torch.randn(len(indices["test"]), 128),
+        "H_test": torch.randn(len(indices["test"]), 256),
         "y_test": torch.as_tensor([test_ds.targets[i] for i in indices["test"]], dtype=torch.long),
         "training_seconds": 0.1,
         "feature_extraction_seconds": 0.1,
+        "training_summary": {
+            "selected_epoch": 1,
+            "selected_validation_loss": 1.0,
+            "selected_validation_accuracy": 10.0,
+        },
     }
     save_representation(path, data, metadata)
 

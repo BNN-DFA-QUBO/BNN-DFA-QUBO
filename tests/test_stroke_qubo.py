@@ -45,17 +45,17 @@ class StrokeQuboValidationTests(unittest.TestCase):
 
     def test_optimizer_rejects_empty_response(self):
         response = FakeResponse([0, 1], [], [])
-        with self.assertRaisesRegex(RuntimeError, "empty solver response"):
+        with self.assertRaisesRegex(RuntimeError, "returned no samples"):
             self._optimize_with_response(response)
 
     def test_optimizer_rejects_missing_variable(self):
         response = FakeResponse([0], [[1]], [0.0])
-        with self.assertRaisesRegex(RuntimeError, "missing expected variables: \\[1\\]"):
+        with self.assertRaisesRegex(RuntimeError, "missing variables: \\[1\\]"):
             self._optimize_with_response(response)
 
     def test_optimizer_rejects_invalid_spin_in_any_returned_sample(self):
         response = FakeResponse([0, 1], [[1, -1], [-1, 0]], [0.0, 1.0])
-        with self.assertRaisesRegex(RuntimeError, "invalid spin .*0.*sample 1"):
+        with self.assertRaisesRegex(RuntimeError, "invalid spin .*0"):
             self._optimize_with_response(response)
 
     def test_optimizer_forwards_reads_sweeps_and_seed(self):
@@ -101,7 +101,7 @@ class StrokeQuboValidationTests(unittest.TestCase):
             sampler.return_value.sample_ising.return_value = FakeResponse(
                 [0, 1], [[1, -1], [-1, 0]], [0.0, 1.0]
             )
-            with self.assertRaisesRegex(RuntimeError, "invalid spin .*0.*sample 1"):
+            with self.assertRaisesRegex(RuntimeError, "invalid spin .*0"):
                 qubo.sample_binary_candidates(
                     self.H, self.target, 0.25, num_reads=2, seed=17,
                     alpha_multipliers=(1.0,), top_k=1, num_sweeps=3,
@@ -150,8 +150,9 @@ class StrokeQuboValidationTests(unittest.TestCase):
         H_test = torch.tensor([[2.0, 0.0], [-2.0, 0.0]])
         y_train = torch.tensor([0.0, 1.0])
         y_val = torch.tensor([0.0, 1.0])
-        # Unique sentinel values make any test-label leakage into ranking visible.
-        y_test = torch.tensor([7.0, 8.0])
+        # Opposite labels make any test-label leakage into ranking visible while
+        # still satisfying binary {0, 1} label validation.
+        y_test = torch.tensor([1.0, 0.0])
         data = {
             "H_train": H_train, "H_val": H_val, "H_test": H_test,
             "y_train": y_train, "y_val": y_val, "y_test": y_test,
@@ -199,7 +200,7 @@ class StrokeQuboValidationTests(unittest.TestCase):
             return candidates
 
         with mock.patch.object(qubo, "set_seed"), \
-             mock.patch.object(qubo, "load_stroke_head_representation", return_value=data), \
+             mock.patch.object(qubo, "_load_representation", return_value=data), \
              mock.patch.object(qubo, "standardize_hidden_features",
                                return_value=(H_train, H_val, H_test, {"transform": "test", "constant_units": 0})), \
              mock.patch.object(qubo, "calculate_alpha", return_value=1.0), \

@@ -45,6 +45,7 @@ from models.qubo_head import (
 from utils.CIFAR10.data import get_device
 
 from utils.CIFAR10.representation import (
+    BACKBONE_PARAMETER_COUNT,
     DEFAULT_REPRESENTATION_DIR,
 )
 
@@ -669,7 +670,7 @@ def main():
     backbone_params = int(
         metadata.get(
             "backbone_parameter_count",
-            29002,
+            BACKBONE_PARAMETER_COUNT,
         )
     )
 
@@ -687,23 +688,49 @@ def main():
     # Timing metadata
     # --------------------------------------------------------
 
-    backbone_training_time = representation.get(
-        "training_seconds",
-        0.0,
+    raw_backbone_time = representation.get("training_seconds")
+    raw_extraction_time = representation.get("feature_extraction_seconds")
+
+    backbone_training_time = (
+        float(raw_backbone_time)
+        if raw_backbone_time is not None
+        else None
+    )
+    feature_extraction_time = (
+        float(raw_extraction_time)
+        if raw_extraction_time is not None
+        else None
     )
 
-    feature_extraction_time = representation.get(
-        "feature_extraction_seconds",
-        0.0,
+    if backbone_training_time is not None and feature_extraction_time is not None:
+        timing_status = "complete"
+        end_to_end_time = backbone_training_time + feature_extraction_time + fit_time
+    elif backbone_training_time is not None:
+        timing_status = "missing_extraction_time"
+        end_to_end_time = None
+    elif feature_extraction_time is not None:
+        timing_status = "missing_backbone_time"
+        end_to_end_time = None
+    else:
+        timing_status = "missing_backbone_and_extraction_time"
+        end_to_end_time = None
+
+    current_run_total_time = (
+        (backbone_training_time if rep_source == "trained" and backbone_training_time is not None else 0.0)
+        + (feature_extraction_time if rep_source == "trained" and feature_extraction_time is not None else 0.0)
+        + fit_time
     )
 
-    timing_status = (
-        "complete"
-        if (
-            backbone_training_time is not None
-            and feature_extraction_time is not None
+    qubo_grid_protocol = (
+        f"reads={list(args.num_reads_grid)};"
+        f"sweeps={list(args.num_sweeps_grid)};"
+        f"scale_multipliers={list(args.scale_multipliers)}"
+        if args.qubo_tuning
+        else (
+            f"fixed:reads={selected_reads};"
+            f"sweeps={selected_sweeps};"
+            f"scale_multiplier={selected_multiplier}"
         )
-        else "incomplete"
     )
 
     # --------------------------------------------------------
@@ -731,6 +758,10 @@ def main():
 
         head_fit_time_sec=fit_time,
 
+        end_to_end_training_time_sec=end_to_end_time,
+
+        current_run_total_time_sec=current_run_total_time,
+
         backbone_parameter_count=backbone_params,
 
         head_parameter_count=head_params,
@@ -748,6 +779,8 @@ def main():
         qubo_num_reads_selected=selected_reads,
 
         qubo_num_sweeps_selected=selected_sweeps,
+
+        qubo_grid_protocol=qubo_grid_protocol,
 
         qubo_scale_multiplier_selected=selected_multiplier,
 

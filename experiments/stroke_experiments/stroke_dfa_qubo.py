@@ -1468,6 +1468,17 @@ if __name__ == "__main__":
 
         # Use stored metadata if available.
         backbone_params = DEFAULT_BACKBONE_PARAMETER_COUNT
+        try:
+            loaded_rep = load_stroke_head_representation(rep_source)
+            meta = loaded_rep.get("metadata", {}) if isinstance(loaded_rep, dict) else {}
+            stored_count = loaded_rep.get(
+                "backbone_parameter_count",
+                meta.get("backbone_parameter_count") if isinstance(meta, dict) else None,
+            )
+            if stored_count is not None:
+                backbone_params = int(stored_count)
+        except Exception:
+            backbone_params = DEFAULT_BACKBONE_PARAMETER_COUNT
 
     else:
 

@@ -19,8 +19,8 @@ class TestCIFARDFA(unittest.TestCase):
         self.assertEqual(self.dfa.feedback_conv1.shape, (10, 8192))
         # Conv2: 10 x 4096 (where 4096 = 64 * 8 * 8)
         self.assertEqual(self.dfa.feedback_conv2.shape, (10, 4096))
-        # Dense: 10 x 128
-        self.assertEqual(self.dfa.feedback_dense.shape, (10, 128))
+        # Dense: 10 x 256
+        self.assertEqual(self.dfa.feedback_dense.shape, (10, 256))
 
     def test_feedback_matrices_remain_fixed(self):
         b1_initial = self.dfa.feedback_conv1.clone()
@@ -55,9 +55,9 @@ class TestCIFARDFA(unittest.TestCase):
             "conv1.bias": (32,),
             "conv2.weight": (64, 32, 3, 3),
             "conv2.bias": (64,),
-            "fc1.weight": (128, 64),
-            "fc1.bias": (128,),
-            "fc2.weight": (10, 128),
+            "fc1.weight": (256, 1024),
+            "fc1.bias": (256,),
+            "fc2.weight": (10, 256),
             "fc2.bias": (10,),
         }
 

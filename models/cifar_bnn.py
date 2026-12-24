@@ -8,7 +8,7 @@ Architecture:
       -> ReLU -> [B, 64, 8, 8]
       -> Adaptive Average Pooling (4x4) -> [B, 1024]
       -> BinaryLinear(1024, 256)
-      -> ReLU -> [B, 128]
+      -> ReLU -> [B, 256]
       -> BinaryLinear(256, 10)
       -> [B, 10] class logits
 """
