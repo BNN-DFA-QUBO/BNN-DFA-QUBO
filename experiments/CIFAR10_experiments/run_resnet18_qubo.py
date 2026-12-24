@@ -1,146 +1,1088 @@
 """Transfer-learning CIFAR-10 benchmark with five shared linear/binary heads.
 
 This is a separate experimental track; it does NOT replace the BNN-DFA baseline.
-Backbone: ImageNet-pretrained ResNet18 fine-tuned on CIFAR-10.
-All heads consume the same frozen 512-D penultimate representation.
+
+Backbone:
+    ImageNet-pretrained ResNet18 fine-tuned on CIFAR-10.
+
+Representation:
+    Frozen 512-dimensional penultimate-layer features.
+
+All five heads use the same train, validation and test representations.
 """
+
 from __future__ import annotations
-import argparse, random, time
+
+import argparse
+import csv
+import random
+import time
 from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
+
+from torch.utils.data import DataLoader
+
 from torchvision import datasets, transforms, models
 
-from experiments.CIFAR10_experiments.cifar_dfa_least_squares import fit_and_evaluate_ridge
-from experiments.CIFAR10_experiments.cifar_dfa_binarized_ls import evaluate_binarized_head
-from experiments.CIFAR10_experiments.cifar_dfa_direct_binary import evaluate_direct_binary_head
-from experiments.CIFAR10_experiments.cifar_dfa_ste_binary import evaluate_ste_head
-from experiments.CIFAR10_experiments.cifar_dfa_qubo import fit_fixed_qubo, evaluate_qubo
-from experiments.CIFAR10_experiments.tune_qubo_validation import tune_from_representations
+from experiments.CIFAR10_experiments.cifar_dfa_least_squares import (
+    fit_and_evaluate_ridge,
+)
 
-MEAN=(0.485,0.456,0.406)
-STD=(0.229,0.224,0.225)
+from experiments.CIFAR10_experiments.cifar_dfa_binarized_ls import (
+    evaluate_binarized_head,
+)
 
-def seed_everything(seed):
-    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+from experiments.CIFAR10_experiments.cifar_dfa_direct_binary import (
+    evaluate_direct_binary_head,
+)
+
+from experiments.CIFAR10_experiments.cifar_dfa_ste_binary import (
+    evaluate_ste_head,
+)
+
+from experiments.CIFAR10_experiments.cifar_dfa_qubo import (
+    fit_fixed_qubo,
+    evaluate_qubo,
+)
+
+from experiments.CIFAR10_experiments.tune_qubo_validation import (
+    tune_from_representations,
+)
+
+
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+
+NUM_CLASSES = 10
+FEATURE_DIMENSION = 512
+
+
+# ---------------------------------------------------------
+# Reproducibility
+# ---------------------------------------------------------
+
+def seed_everything(seed: int) -> None:
+
+    random.seed(seed)
+    np.random.seed(seed)
+
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+# ---------------------------------------------------------
+# Feature extractor
+# ---------------------------------------------------------
 
 class ResNetFeatures(nn.Module):
-    def __init__(self, pretrained=True):
-        super().__init__()
-        weights=models.ResNet18_Weights.DEFAULT if pretrained else None
-        self.net=models.resnet18(weights=weights)
-        self.net.fc=nn.Identity()
-    def forward(self,x): return self.net(x)
+    """ResNet18 penultimate-layer feature extractor."""
 
-def accuracy(logits,y):
-    return (logits.argmax(1)==y).float().mean().item()*100
+    def __init__(self, pretrained: bool = True):
+
+        super().__init__()
+
+        weights = (
+            models.ResNet18_Weights.DEFAULT
+            if pretrained
+            else None
+        )
+
+        self.net = models.resnet18(
+            weights=weights
+        )
+
+        self.net.fc = nn.Identity()
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ---------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------
+
+def accuracy(logits, labels):
+
+    return (
+        logits.argmax(dim=1) == labels
+    ).float().mean().item() * 100.0
+
+
+# ---------------------------------------------------------
+# Argument validation
+# ---------------------------------------------------------
+
+def validate_arguments(args, parser):
+
+    if args.epochs <= 0:
+        parser.error("--epochs must be positive")
+
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be positive")
+
+    if args.num_reads <= 0:
+        parser.error("--num-reads must be positive")
+
+    if args.num_sweeps <= 0:
+        parser.error("--num-sweeps must be positive")
+
+    if not 0 < args.validation_fraction < 1:
+        parser.error(
+            "--validation-fraction must be between 0 and 1"
+        )
+
+    if (
+        not np.isfinite(args.scale_multiplier)
+        or args.scale_multiplier <= 0
+    ):
+        parser.error(
+            "--scale-multiplier must be finite and positive"
+        )
+
+    if args.seed < 0 or args.seed >= 2**32:
+        parser.error(
+            "--seed must be in the range [0, 2**32 - 1]"
+        )
+
+
+# ---------------------------------------------------------
+# Dataset construction
+# ---------------------------------------------------------
+
+def create_datasets(args):
+
+    augmentation = transforms.Compose([
+        transforms.Resize(96),
+        transforms.RandomCrop(96, padding=8),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+        transforms.Normalize(MEAN, STD),
+    ])
+
+    evaluation_transform = transforms.Compose([
+        transforms.Resize(96),
+        transforms.ToTensor(),
+        transforms.Normalize(MEAN, STD),
+    ])
+
+    raw_train = datasets.CIFAR10(
+        str(args.data_dir),
+        train=True,
+        download=True,
+    )
+
+    raw_test = datasets.CIFAR10(
+        str(args.data_dir),
+        train=False,
+        download=True,
+    )
+
+    labels = np.asarray(
+        raw_train.targets
+    )
+
+    from sklearn.model_selection import train_test_split
+
+    train_indices, validation_indices = train_test_split(
+        np.arange(len(raw_train)),
+        test_size=args.validation_fraction,
+        random_state=args.seed,
+        stratify=labels,
+    )
+
+    class DatasetView(torch.utils.data.Dataset):
+
+        def __init__(self, base, indices, transform):
+
+            self.base = base
+            self.indices = indices
+            self.transform = transform
+
+        def __len__(self):
+
+            return len(self.indices)
+
+        def __getitem__(self, index):
+
+            image, label = self.base[
+                int(self.indices[index])
+            ]
+
+            return self.transform(image), label
+
+    train_augmented = DatasetView(
+        raw_train,
+        train_indices,
+        augmentation,
+    )
+
+    train_evaluation = DatasetView(
+        raw_train,
+        train_indices,
+        evaluation_transform,
+    )
+
+    validation_dataset = DatasetView(
+        raw_train,
+        validation_indices,
+        evaluation_transform,
+    )
+
+    test_dataset = DatasetView(
+        raw_test,
+        np.arange(len(raw_test)),
+        evaluation_transform,
+    )
+
+    return (
+        train_augmented,
+        train_evaluation,
+        validation_dataset,
+        test_dataset,
+    )
+
+
+# ---------------------------------------------------------
+# Backbone training
+# ---------------------------------------------------------
+
+def train_backbone(
+    model,
+    train_loader,
+    validation_loader,
+    device,
+    epochs,
+):
+
+    optimizer = torch.optim.SGD(
+        model.parameters(),
+        lr=0.01,
+        momentum=0.9,
+        weight_decay=5e-4,
+        nesterov=True,
+    )
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+    )
+
+    best_validation_accuracy = -1.0
+    best_state = None
+
+    started = time.perf_counter()
+
+    for epoch in range(epochs):
+
+        model.train()
+
+        loss_sum = 0.0
+        correct = 0
+        total = 0
+
+        for images, labels in train_loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            optimizer.zero_grad(
+                set_to_none=True
+            )
+
+            logits = model(images)
+
+            loss = F.cross_entropy(
+                logits,
+                labels,
+                label_smoothing=0.05,
+            )
+
+            loss.backward()
+            optimizer.step()
+
+            loss_sum += loss.item() * len(labels)
+
+            correct += (
+                logits.argmax(dim=1) == labels
+            ).sum().item()
+
+            total += len(labels)
+
+        model.eval()
+
+        validation_correct = 0
+        validation_total = 0
+
+        with torch.no_grad():
+
+            for images, labels in validation_loader:
+
+                images = images.to(device)
+                labels = labels.to(device)
+
+                logits = model(images)
+
+                validation_correct += (
+                    logits.argmax(dim=1) == labels
+                ).sum().item()
+
+                validation_total += len(labels)
+
+        validation_accuracy = (
+            100.0
+            * validation_correct
+            / validation_total
+        )
+
+        scheduler.step()
+
+        improved = (
+            validation_accuracy > best_validation_accuracy
+        )
+
+        if improved:
+
+            best_validation_accuracy = validation_accuracy
+
+            best_state = {
+                key: value.detach().cpu().clone()
+                for key, value in model.state_dict().items()
+            }
+
+        print(
+            f"Epoch {epoch + 1:02d}/{epochs}: "
+            f"train_loss={loss_sum / total:.4f} "
+            f"train_acc={100.0 * correct / total:.2f}% "
+            f"val_acc={validation_accuracy:.2f}%"
+            + (" *BEST*" if improved else "")
+        )
+
+    if best_state is None:
+
+        raise RuntimeError(
+            "Backbone training did not produce a valid checkpoint"
+        )
+
+    model.load_state_dict(best_state)
+
+    training_seconds = (
+        time.perf_counter() - started
+    )
+
+    return (
+        model,
+        best_validation_accuracy,
+        training_seconds,
+    )
+
+
+# ---------------------------------------------------------
+# Frozen feature extraction
+# ---------------------------------------------------------
+
+def extract_representations(
+    model,
+    evaluation_loaders,
+    device,
+):
+
+    extractor = ResNetFeatures(
+        pretrained=False
+    ).to(device)
+
+    backbone_state = {
+        key: value
+        for key, value in model.state_dict().items()
+        if not key.startswith("fc.")
+    }
+
+    extractor.net.load_state_dict(
+        backbone_state,
+        strict=True,
+    )
+
+    extractor.eval()
+
+    features = []
+    labels = []
+
+    started = time.perf_counter()
+
+    with torch.no_grad():
+
+        for loader in evaluation_loaders:
+
+            split_features = []
+            split_labels = []
+
+            for images, targets in loader:
+
+                batch_features = extractor(
+                    images.to(device)
+                )
+
+                split_features.append(
+                    batch_features.cpu()
+                )
+
+                split_labels.append(
+                    targets.cpu()
+                )
+
+            features.append(
+                torch.cat(split_features)
+            )
+
+            labels.append(
+                torch.cat(split_labels)
+            )
+
+    extraction_seconds = (
+        time.perf_counter() - started
+    )
+
+    H_train, H_validation, H_test = features
+
+    y_train, y_validation, y_test = labels
+
+    if H_train.shape[1] != FEATURE_DIMENSION:
+
+        raise RuntimeError(
+            f"Expected {FEATURE_DIMENSION}-dimensional "
+            f"ResNet18 features, got {H_train.shape[1]}"
+        )
+
+    # Fit standardization using training features only.
+    mean = H_train.mean(
+        dim=0,
+        keepdim=True,
+    )
+
+    std = H_train.std(
+        dim=0,
+        keepdim=True,
+    ).clamp_min(1e-5)
+
+    H_train = (H_train - mean) / std
+
+    H_validation = (
+        H_validation - mean
+    ) / std
+
+    H_test = (
+        H_test - mean
+    ) / std
+
+    return (
+        H_train,
+        H_validation,
+        H_test,
+        y_train,
+        y_validation,
+        y_test,
+        extraction_seconds,
+    )
+
+
+# ---------------------------------------------------------
+# Main experiment
+# ---------------------------------------------------------
 
 def main():
-    p=argparse.ArgumentParser()
-    p.add_argument("--seed",type=int,default=42)
-    p.add_argument("--epochs",type=int,default=20)
-    p.add_argument("--batch-size",type=int,default=128)
-    p.add_argument("--validation-fraction",type=float,default=.1)
-    p.add_argument("--num-reads",type=int,default=50)
-    p.add_argument("--num-sweeps",type=int,default=500)
-    p.add_argument("--qubo-tune",action="store_true")
-    p.add_argument("--data-dir",type=Path,default=Path("data/cifar10/raw"))
-    p.add_argument("--output-dir",type=Path,default=Path("data/resnet18_cifar10"))
-    p.add_argument("--no-pretrained",action="store_true")
-    args=p.parse_args()
-    if not 0<args.validation_fraction<1: p.error("validation-fraction must be between 0 and 1")
-    seed_everything(args.seed)
-    device=torch.device("mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu"))
-    print(f"ResNet18 CIFAR-10 | seed={args.seed} | device={device}")
-    print("Pretrained ImageNet weights are downloaded on first run if not cached.")
-    aug=transforms.Compose([transforms.Resize(96),transforms.RandomCrop(96,padding=8),transforms.RandomHorizontalFlip(),transforms.ToTensor(),transforms.Normalize(MEAN,STD)])
-    ev=transforms.Compose([transforms.Resize(96),transforms.ToTensor(),transforms.Normalize(MEAN,STD)])
-    raw_train=datasets.CIFAR10(str(args.data_dir),train=True,download=True)
-    raw_test=datasets.CIFAR10(str(args.data_dir),train=False,download=True)
-    yall=np.asarray(raw_train.targets)
-    from sklearn.model_selection import train_test_split
-    tr,va=train_test_split(np.arange(len(raw_train)),test_size=args.validation_fraction,random_state=args.seed,stratify=yall)
-    class View(torch.utils.data.Dataset):
-        def __init__(self,base,indices,tf): self.base,self.indices,self.tf=base,indices,tf
-        def __len__(self): return len(self.indices)
-        def __getitem__(self,i):
-            x,y=self.base[int(self.indices[i])]; return self.tf(x),y
-    train_aug=View(raw_train,tr,aug); train_eval=View(raw_train,tr,ev)
-    val_ds=View(raw_train,va,ev); test_ds=View(raw_test,np.arange(len(raw_test)),ev)
-    workers=0
-    train_loader=DataLoader(train_aug,batch_size=args.batch_size,shuffle=True,num_workers=workers)
-    eval_loaders=[DataLoader(d,batch_size=args.batch_size*2,shuffle=False,num_workers=workers) for d in (train_eval,val_ds,test_ds)]
-    model=models.resnet18(weights=None) if args.no_pretrained else models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-    model.fc=nn.Linear(model.fc.in_features,10)
-    model=model.to(device)
-    # Fine-tune full network; low LR protects pretrained visual features.
-    opt=torch.optim.SGD(model.parameters(),lr=.01,momentum=.9,weight_decay=5e-4,nesterov=True)
-    sched=torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=args.epochs)
-    best=-1; best_state=None; started=time.perf_counter()
-    for ep in range(args.epochs):
-        model.train(); loss_sum=0; correct=total=0
-        for x,y in train_loader:
-            x,y=x.to(device),y.to(device)
-            opt.zero_grad(set_to_none=True); logits=model(x); loss=F.cross_entropy(logits,y,label_smoothing=.05)
-            loss.backward(); opt.step()
-            loss_sum+=loss.item()*len(y); correct+=(logits.argmax(1)==y).sum().item(); total+=len(y)
-        model.eval(); vc=vt=0
-        with torch.no_grad():
-            for x,y in eval_loaders[1]:
-                x,y=x.to(device),y.to(device); vc+=(model(x).argmax(1)==y).sum().item(); vt+=len(y)
-        vacc=100*vc/vt; sched.step()
-        if vacc>best: best=vacc; best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
-        print(f"Epoch {ep+1:02d}/{args.epochs}: train_loss={loss_sum/total:.4f} train_acc={100*correct/total:.2f}% val_acc={vacc:.2f}%"+(" *BEST*" if vacc==best else ""))
-    model.load_state_dict(best_state); model.eval()
-    train_time=time.perf_counter()-started
-    # Extract identical frozen penultimate features for all five heads.
-    backbone=ResNetFeatures(pretrained=False).to(device)
-    backbone.net.load_state_dict({k:v for k,v in model.state_dict().items() if not k.startswith("fc.")},strict=True)
-    backbone.eval()
-    feats=[]; labels=[]; extraction=time.perf_counter()
-    with torch.no_grad():
-        for loader in eval_loaders:
-            h=[]; ylist=[]
-            for x,y in loader:
-                h.append(backbone(x.to(device)).cpu()); ylist.append(y.cpu())
-            feats.append(torch.cat(h)); labels.append(torch.cat(ylist))
-    Htr,Hv,Hte=feats; ytr,yv,yte=labels
-    # Standardize from training statistics only. This is essential for optimizer stability.
-    mu=Htr.mean(0,keepdim=True); sd=Htr.std(0,keepdim=True).clamp_min(1e-5)
-    Htr=(Htr-mu)/sd; Hv=(Hv-mu)/sd; Hte=(Hte-mu)/sd
-    ext_time=time.perf_counter()-extraction
-    print(f"\nFrozen representation: {Htr.shape[1]} dimensions | backbone best val={best:.2f}%")
-    rows=[]
-    def report(name,accs,sec):
-        rows.append((name,accs["train"],accs["validation"],accs["test"],sec))
-    w,acc,t=fit_and_evaluate_ridge(Htr,ytr,Hv,yv,Hte,yte,lambda_relative=1e-4); report("Real LS",acc,t)
-    (_,_,_),acc,t=evaluate_binarized_head(Htr,ytr,Hv,yv,Hte,yte,w); report("Binarized LS",acc,t)
-    (_, _),acc,t=evaluate_direct_binary_head(Htr,ytr,Hv,yv,Hte,yte,steps=1500,lr=.01,seed=args.seed); report("Direct Binary",acc,t)
-    _,acc,t=evaluate_ste_head(Htr,ytr,Hv,yv,Hte,yte,epochs=500,lr=.003,seed=args.seed); report("STE Binary",acc,t)
-    if args.qubo_tune:
-        winner,_=tune_from_representations(Htr,ytr,Hv,yv,args.seed,(25,50),(250,500),(.25,.5))
-        if winner is None: raise RuntimeError("All QUBO validation candidates failed.")
-        nr,ns,mult=winner["num_reads"],winner["num_sweeps"],winner["scale_multiplier"]
-        qw,qs,qb=winner["_weights"],winner["_scales"],winner["_bias"]
-        t=float(winner["runtime_sec"])
-    else:
-        nr,ns,mult=args.num_reads,args.num_sweeps,.5
-        qw,qs,qb,t=fit_fixed_qubo(Htr,ytr,num_reads=nr,num_sweeps=ns,seed=args.seed)
-    qa={"train":evaluate_qubo(Htr,ytr,qw,qs,qb),"validation":evaluate_qubo(Hv,yv,qw,qs,qb),"test":evaluate_qubo(Hte,yte,qw,qs,qb)}
-    report("QUBO Binary",qa,t)
-    print("\n"+"="*76); print(f"{'HEAD':22s} {'TRAIN':>9s} {'VAL':>9s} {'TEST':>9s} {'TIME(s)':>10s}")
-    for r in rows: print(f"{r[0]:22s} {r[1]:8.2f}% {r[2]:8.2f}% {r[3]:8.2f}% {r[4]:10.2f}")
-    print("="*76)
-    print(f"QUBO settings: reads={nr}, sweeps={ns}, multiplier={mult}")
-    args.output_dir.mkdir(parents=True,exist_ok=True)
-    torch.save({"state_dict":model.state_dict(),"seed":args.seed,"best_validation_accuracy":best,"epochs":args.epochs},args.output_dir/f"resnet18_cifar10_seed_{args.seed}.pt")
-    import csv
-    with open(args.output_dir/f"heads_seed_{args.seed}.csv","w",newline="") as f:
-        wr=csv.writer(f); wr.writerow(["head","train_accuracy","validation_accuracy","test_accuracy","fit_seconds"]); wr.writerows(rows)
-    print(f"Saved model and head results under {args.output_dir}")
 
-if __name__=="__main__": main()
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+    )
+
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=20,
+    )
+
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=128,
+    )
+
+    parser.add_argument(
+        "--validation-fraction",
+        type=float,
+        default=0.1,
+    )
+
+    parser.add_argument(
+        "--num-reads",
+        type=int,
+        default=50,
+    )
+
+    parser.add_argument(
+        "--num-sweeps",
+        type=int,
+        default=500,
+    )
+
+    parser.add_argument(
+        "--scale-multiplier",
+        type=float,
+        default=0.5,
+        help=(
+            "Fixed-mode QUBO scale multiplier. "
+            "Ignored when --qubo-tune is enabled."
+        ),
+    )
+
+    parser.add_argument(
+        "--qubo-tune",
+        action="store_true",
+        help="Enable validation-only QUBO tuning.",
+    )
+
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("data/cifar10/raw"),
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("data/resnet18_cifar10"),
+    )
+
+    parser.add_argument(
+        "--no-pretrained",
+        action="store_true",
+        help="Train ResNet18 without ImageNet pretrained weights.",
+    )
+
+    args = parser.parse_args()
+
+    validate_arguments(
+        args,
+        parser,
+    )
+
+    seed_everything(args.seed)
+
+    device = torch.device(
+        "mps"
+        if torch.backends.mps.is_available()
+        else (
+            "cuda"
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+    )
+
+    print(
+        f"ResNet18 CIFAR-10 | "
+        f"seed={args.seed} | device={device}"
+    )
+
+    if not args.no_pretrained:
+
+        print(
+            "ImageNet pretrained weights may be downloaded "
+            "on the first run."
+        )
+
+    # -----------------------------------------------------
+    # Dataset and loaders
+    # -----------------------------------------------------
+
+    (
+        train_augmented,
+        train_evaluation,
+        validation_dataset,
+        test_dataset,
+    ) = create_datasets(args)
+
+    train_loader = DataLoader(
+        train_augmented,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    evaluation_loaders = [
+        DataLoader(
+            dataset,
+            batch_size=args.batch_size * 2,
+            shuffle=False,
+            num_workers=0,
+        )
+        for dataset in (
+            train_evaluation,
+            validation_dataset,
+            test_dataset,
+        )
+    ]
+
+    # -----------------------------------------------------
+    # Backbone
+    # -----------------------------------------------------
+
+    weights = (
+        None
+        if args.no_pretrained
+        else models.ResNet18_Weights.DEFAULT
+    )
+
+    model = models.resnet18(
+        weights=weights
+    )
+
+    model.fc = nn.Linear(
+        model.fc.in_features,
+        NUM_CLASSES,
+    )
+
+    model = model.to(device)
+
+    (
+        model,
+        best_validation_accuracy,
+        backbone_training_seconds,
+    ) = train_backbone(
+        model,
+        train_loader,
+        evaluation_loaders[1],
+        device,
+        args.epochs,
+    )
+
+    # -----------------------------------------------------
+    # Shared frozen representations
+    # -----------------------------------------------------
+
+    (
+        H_train,
+        H_validation,
+        H_test,
+        y_train,
+        y_validation,
+        y_test,
+        feature_extraction_seconds,
+    ) = extract_representations(
+        model,
+        evaluation_loaders,
+        device,
+    )
+
+    print(
+        f"\nFrozen representation: "
+        f"{H_train.shape[1]} dimensions"
+    )
+
+    print(
+        f"Backbone best validation accuracy: "
+        f"{best_validation_accuracy:.2f}%"
+    )
+
+    print(
+        f"Backbone training: "
+        f"{backbone_training_seconds:.2f}s"
+    )
+
+    print(
+        f"Feature extraction: "
+        f"{feature_extraction_seconds:.2f}s"
+    )
+
+    # -----------------------------------------------------
+    # Head fitting
+    # -----------------------------------------------------
+
+    rows = []
+
+    def report(name, accuracies, seconds):
+
+        rows.append({
+            "head": name,
+            "train_accuracy": accuracies["train"],
+            "validation_accuracy": accuracies["validation"],
+            "test_accuracy": accuracies["test"],
+            "fit_seconds": float(seconds),
+        })
+
+    # Real least-squares head.
+    ridge_weights, accuracies, fit_seconds = (
+        fit_and_evaluate_ridge(
+            H_train,
+            y_train,
+            H_validation,
+            y_validation,
+            H_test,
+            y_test,
+            lambda_relative=1e-4,
+        )
+    )
+
+    report(
+        "Real LS",
+        accuracies,
+        fit_seconds,
+    )
+
+    # Binarized least-squares head.
+    _, accuracies, fit_seconds = (
+        evaluate_binarized_head(
+            H_train,
+            y_train,
+            H_validation,
+            y_validation,
+            H_test,
+            y_test,
+            ridge_weights,
+        )
+    )
+
+    report(
+        "Binarized LS",
+        accuracies,
+        fit_seconds,
+    )
+
+    # Direct binary head.
+    _, accuracies, fit_seconds = (
+        evaluate_direct_binary_head(
+            H_train,
+            y_train,
+            H_validation,
+            y_validation,
+            H_test,
+            y_test,
+            steps=1500,
+            lr=0.01,
+            seed=args.seed,
+        )
+    )
+
+    report(
+        "Direct Binary",
+        accuracies,
+        fit_seconds,
+    )
+
+    # Straight-through estimator head.
+    _, accuracies, fit_seconds = (
+        evaluate_ste_head(
+            H_train,
+            y_train,
+            H_validation,
+            y_validation,
+            H_test,
+            y_test,
+            epochs=500,
+            lr=0.003,
+            seed=args.seed,
+        )
+    )
+
+    report(
+        "STE Binary",
+        accuracies,
+        fit_seconds,
+    )
+
+    # -----------------------------------------------------
+    # QUBO head
+    # -----------------------------------------------------
+
+    if args.qubo_tune:
+
+        winner, tuning_rows = tune_from_representations(
+            H_train,
+            y_train,
+            H_validation,
+            y_validation,
+            args.seed,
+            (25, 50),
+            (250, 500),
+            (0.25, 0.5),
+        )
+
+        if winner is None:
+
+            raise RuntimeError(
+                "All QUBO validation candidates failed."
+            )
+
+        qubo_weights = winner["_weights"]
+        qubo_scales = winner["_scales"]
+        qubo_bias = winner["_bias"]
+
+        num_reads = winner["num_reads"]
+        num_sweeps = winner["num_sweeps"]
+
+        selected_multiplier = winner["scale_multiplier"]
+
+        qubo_fit_seconds = float(
+            winner["tuning_total_seconds"]
+        )
+
+        qubo_selected_candidate_seconds = float(
+            winner["runtime_sec"]
+        )
+
+    else:
+
+        num_reads = args.num_reads
+        num_sweeps = args.num_sweeps
+
+        selected_multiplier = args.scale_multiplier
+
+        # Requires the corresponding fit_fixed_qubo update:
+        # add scale_multiplier to its signature and apply it
+        # to the training-derived Ridge scales before annealing.
+        (
+            qubo_weights,
+            qubo_scales,
+            qubo_bias,
+            qubo_fit_seconds,
+        ) = fit_fixed_qubo(
+            H_train,
+            y_train,
+            num_reads=num_reads,
+            num_sweeps=num_sweeps,
+            seed=args.seed,
+            scale_multiplier=selected_multiplier,
+        )
+
+        tuning_rows = None
+
+        qubo_selected_candidate_seconds = qubo_fit_seconds
+
+    qubo_accuracies = {
+        "train": evaluate_qubo(
+            H_train,
+            y_train,
+            qubo_weights,
+            qubo_scales,
+            qubo_bias,
+        ),
+
+        "validation": evaluate_qubo(
+            H_validation,
+            y_validation,
+            qubo_weights,
+            qubo_scales,
+            qubo_bias,
+        ),
+
+        "test": evaluate_qubo(
+            H_test,
+            y_test,
+            qubo_weights,
+            qubo_scales,
+            qubo_bias,
+        ),
+    }
+
+    report(
+        "QUBO Binary",
+        qubo_accuracies,
+        qubo_fit_seconds,
+    )
+
+    # -----------------------------------------------------
+    # Results display
+    # -----------------------------------------------------
+
+    print("\n" + "=" * 82)
+
+    print(
+        f"{'HEAD':22s} "
+        f"{'TRAIN':>10s} "
+        f"{'VALIDATION':>12s} "
+        f"{'TEST':>10s} "
+        f"{'TIME(s)':>10s}"
+    )
+
+    for row in rows:
+
+        print(
+            f"{row['head']:22s} "
+            f"{row['train_accuracy']:9.2f}% "
+            f"{row['validation_accuracy']:11.2f}% "
+            f"{row['test_accuracy']:9.2f}% "
+            f"{row['fit_seconds']:10.2f}"
+        )
+
+    print("=" * 82)
+
+    print(
+        f"QUBO settings: "
+        f"reads={num_reads}, "
+        f"sweeps={num_sweeps}, "
+        f"multiplier={selected_multiplier}"
+    )
+
+    # -----------------------------------------------------
+    # Timing summary
+    # -----------------------------------------------------
+
+    head_fitting_seconds = sum(
+        row["fit_seconds"]
+        for row in rows
+    )
+
+    total_pipeline_seconds = (
+        backbone_training_seconds
+        + feature_extraction_seconds
+        + head_fitting_seconds
+    )
+
+    print("\nPipeline timing")
+
+    print(
+        f"Backbone training: "
+        f"{backbone_training_seconds:.2f}s"
+    )
+
+    print(
+        f"Feature extraction: "
+        f"{feature_extraction_seconds:.2f}s"
+    )
+
+    print(
+        f"All head fitting: "
+        f"{head_fitting_seconds:.2f}s"
+    )
+
+    print(
+        f"End-to-end pipeline: "
+        f"{total_pipeline_seconds:.2f}s"
+    )
+
+    # -----------------------------------------------------
+    # Save checkpoint and CSV
+    # -----------------------------------------------------
+
+    args.output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    checkpoint_path = (
+        args.output_dir
+        / f"resnet18_cifar10_seed_{args.seed}.pt"
+    )
+
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "seed": args.seed,
+            "best_validation_accuracy": best_validation_accuracy,
+            "epochs": args.epochs,
+            "validation_fraction": args.validation_fraction,
+            "feature_dimension": FEATURE_DIMENSION,
+            "pretrained": not args.no_pretrained,
+        },
+        checkpoint_path,
+    )
+
+    results_path = (
+        args.output_dir
+        / f"heads_seed_{args.seed}.csv"
+    )
+
+    with open(
+        results_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=[
+                "head",
+                "train_accuracy",
+                "validation_accuracy",
+                "test_accuracy",
+                "fit_seconds",
+            ],
+        )
+
+        writer.writeheader()
+        writer.writerows(rows)
+
+    # Save pipeline timing separately.
+    timing_path = (
+        args.output_dir
+        / f"pipeline_timing_seed_{args.seed}.csv"
+    )
+
+    with open(
+        timing_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=[
+                "seed",
+                "backbone_training_seconds",
+                "feature_extraction_seconds",
+                "all_head_fitting_seconds",
+                "end_to_end_seconds",
+                "qubo_fit_seconds",
+                "qubo_selected_candidate_seconds",
+                "qubo_num_reads",
+                "qubo_num_sweeps",
+                "qubo_scale_multiplier",
+                "qubo_tuning_enabled",
+            ],
+        )
+
+        writer.writeheader()
+
+        writer.writerow({
+            "seed": args.seed,
+            "backbone_training_seconds": backbone_training_seconds,
+            "feature_extraction_seconds": feature_extraction_seconds,
+            "all_head_fitting_seconds": head_fitting_seconds,
+            "end_to_end_seconds": total_pipeline_seconds,
+            "qubo_fit_seconds": qubo_fit_seconds,
+            "qubo_selected_candidate_seconds": qubo_selected_candidate_seconds,
+            "qubo_num_reads": num_reads,
+            "qubo_num_sweeps": num_sweeps,
+            "qubo_scale_multiplier": selected_multiplier,
+            "qubo_tuning_enabled": args.qubo_tune,
+        })
+
+    print(
+        f"\nSaved checkpoint: {checkpoint_path}"
+    )
+
+    print(
+        f"Saved head results: {results_path}"
+    )
+
+    print(
+        f"Saved pipeline timing: {timing_path}"
+    )
+
+
+if __name__ == "__main__":
+
+    main()
