@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-DATASETS = ("mnist", "stroke", "bank", "cifar10")
+DATASETS = ("mnist", "stroke", "bank", "cifar10", "resnet18_cifar10")
 METHODS = ("real_ls", "binarized_ls", "direct_binary", "ste_binary", "qubo")
 DEFAULT_OUTPUT_DIR = Path("data/xai_results")
 DEFAULT_ARTIFACT_DIR = Path("data/xai_artifacts")
