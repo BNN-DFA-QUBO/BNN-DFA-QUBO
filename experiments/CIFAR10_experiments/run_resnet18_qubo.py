@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
+import platform
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -51,6 +54,7 @@ from experiments.CIFAR10_experiments.cifar_dfa_qubo import (
 
 from experiments.CIFAR10_experiments.tune_qubo_validation import (
     tune_from_representations,
+    write_tuning_csv,
 )
 
 
@@ -74,6 +78,10 @@ def seed_everything(seed: int) -> None:
 
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 # ---------------------------------------------------------
@@ -613,11 +621,15 @@ def main():
         test_dataset,
     ) = create_datasets(args)
 
+    train_generator = torch.Generator()
+    train_generator.manual_seed(args.seed)
+
     train_loader = DataLoader(
         train_augmented,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=0,
+        generator=train_generator,
     )
 
     evaluation_loaders = [
@@ -832,6 +844,7 @@ def main():
         num_sweeps = winner["num_sweeps"]
 
         selected_multiplier = winner["scale_multiplier"]
+        selected_solver_seed = int(winner["solver_seed"])
 
         qubo_fit_seconds = float(
             winner["tuning_total_seconds"]
@@ -841,16 +854,16 @@ def main():
             winner["runtime_sec"]
         )
 
+        qubo_head_name = "QUBO Binary (validation-tuned)"
+
     else:
 
         num_reads = args.num_reads
         num_sweeps = args.num_sweeps
 
         selected_multiplier = args.scale_multiplier
+        selected_solver_seed = int(args.seed)
 
-        # Requires the corresponding fit_fixed_qubo update:
-        # add scale_multiplier to its signature and apply it
-        # to the training-derived Ridge scales before annealing.
         (
             qubo_weights,
             qubo_scales,
@@ -868,6 +881,8 @@ def main():
         tuning_rows = None
 
         qubo_selected_candidate_seconds = qubo_fit_seconds
+
+        qubo_head_name = "QUBO Binary (fixed config)"
 
     qubo_accuracies = {
         "train": evaluate_qubo(
@@ -896,7 +911,7 @@ def main():
     }
 
     report(
-        "QUBO Binary",
+        qubo_head_name,
         qubo_accuracies,
         qubo_fit_seconds,
     )
@@ -1024,6 +1039,21 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
 
+    # Save tuning candidates CSV when tuning is enabled.
+    tuning_csv_path = None
+    if tuning_rows is not None:
+        tuning_csv_path = write_tuning_csv(
+            rows=tuning_rows,
+            seed=args.seed,
+            epochs=args.epochs,
+            validation_fraction=args.validation_fraction,
+            output_dir=args.output_dir,
+            representation_artifact_id=f"resnet18_cifar10_seed_{args.seed}",
+            n_train=len(y_train),
+            n_validation=len(y_validation),
+            n_test=len(y_test),
+        )
+
     # Save pipeline timing separately.
     timing_path = (
         args.output_dir
@@ -1050,6 +1080,7 @@ def main():
                 "qubo_num_reads",
                 "qubo_num_sweeps",
                 "qubo_scale_multiplier",
+                "qubo_solver_seed_selected",
                 "qubo_tuning_enabled",
             ],
         )
@@ -1067,8 +1098,69 @@ def main():
             "qubo_num_reads": num_reads,
             "qubo_num_sweeps": num_sweeps,
             "qubo_scale_multiplier": selected_multiplier,
+            "qubo_solver_seed_selected": selected_solver_seed,
             "qubo_tuning_enabled": args.qubo_tune,
         })
+
+    # Save explicit reproducibility config JSON alongside results.
+    backbone_param_count = sum(
+        p.numel()
+        for name, p in model.named_parameters()
+        if not name.startswith("fc.")
+    )
+    qubo_binary_weight_count = int(qubo_weights.numel())
+    qubo_scale_count = int(qubo_scales.numel())
+    qubo_bias_count = int(qubo_bias.numel())
+
+    config_path = args.output_dir / f"config_seed_{args.seed}.json"
+    config_payload = {
+        "seed": args.seed,
+        "dataset": "CIFAR-10",
+        "split_counts": {
+            "train": int(len(y_train)),
+            "validation": int(len(y_validation)),
+            "test": int(len(y_test)),
+        },
+        "validation_fraction": args.validation_fraction,
+        "preprocessing": {"mean": list(MEAN), "std": list(STD), "resize": 96},
+        "backbone": {
+            "architecture": "ResNet18",
+            "pretrained": not args.no_pretrained,
+            "feature_dimension": FEATURE_DIMENSION,
+            "parameter_count": int(backbone_param_count),
+        },
+        "training": {
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "optimizer": "SGD",
+            "lr": 0.01,
+            "momentum": 0.9,
+            "weight_decay": 5e-4,
+            "nesterov": True,
+            "scheduler": "CosineAnnealingLR",
+            "label_smoothing": 0.05,
+        },
+        "qubo": {
+            "head_name": qubo_head_name,
+            "tuning_enabled": bool(args.qubo_tune),
+            "num_reads_selected": int(num_reads),
+            "num_sweeps_selected": int(num_sweeps),
+            "scale_multiplier_selected": float(selected_multiplier),
+            "solver_seed_selected": int(selected_solver_seed),
+            "binary_weight_count": qubo_binary_weight_count,
+            "scale_count": qubo_scale_count,
+            "bias_count": qubo_bias_count,
+            "total_head_parameters": qubo_binary_weight_count + qubo_scale_count + qubo_bias_count,
+            "tuning_csv": str(tuning_csv_path) if tuning_csv_path is not None else "",
+        },
+        "environment": {
+            "python": sys.version.split()[0],
+            "torch": torch.__version__,
+            "device": str(device),
+            "platform": platform.platform(),
+        },
+    }
+    config_path.write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
 
     print(
         f"\nSaved checkpoint: {checkpoint_path}"
@@ -1080,6 +1172,10 @@ def main():
 
     print(
         f"Saved pipeline timing: {timing_path}"
+    )
+
+    print(
+        f"Saved run config: {config_path}"
     )
 
 

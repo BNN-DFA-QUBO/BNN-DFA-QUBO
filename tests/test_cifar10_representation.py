@@ -37,7 +37,8 @@ class TestCIFAR10Representation(unittest.TestCase):
         epochs = 2
         val_frac = 0.2
         metadata = build_metadata(
-            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac
+            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac,
+            batch_size=64, learning_rate=0.001, device="cpu",
         )
         path = representation_path(self.out_dir, seed=seed, epochs=epochs, validation_fraction=val_frac)
 
@@ -45,12 +46,17 @@ class TestCIFAR10Representation(unittest.TestCase):
         n_tr, n_val, n_te = len(indices["train"]), len(indices["validation"]), len(indices["test"])
 
         data = {
-            "H_train": torch.randn(n_tr, 128, dtype=torch.float32),
+            "H_train": torch.randn(n_tr, 256, dtype=torch.float32),
             "y_train": torch.as_tensor([self.train_ds.targets[i] for i in indices["train"]], dtype=torch.long),
-            "H_validation": torch.randn(n_val, 128, dtype=torch.float32),
+            "H_validation": torch.randn(n_val, 256, dtype=torch.float32),
             "y_validation": torch.as_tensor([self.train_ds.targets[i] for i in indices["validation"]], dtype=torch.long),
-            "H_test": torch.randn(n_te, 128, dtype=torch.float32),
+            "H_test": torch.randn(n_te, 256, dtype=torch.float32),
             "y_test": torch.as_tensor([self.test_ds.targets[i] for i in indices["test"]], dtype=torch.long),
+            "training_summary": {
+                "selected_epoch": 1,
+                "selected_validation_loss": 1.0,
+                "selected_validation_accuracy": 10.0,
+            },
         }
 
         # Save representation
@@ -70,17 +76,23 @@ class TestCIFAR10Representation(unittest.TestCase):
         epochs = 2
         val_frac = 0.2
         metadata = build_metadata(
-            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac
+            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac,
+            batch_size=64, learning_rate=0.001, device="cpu",
         )
         path = representation_path(self.out_dir, seed=seed, epochs=epochs, validation_fraction=val_frac)
         indices = metadata["split_indices"]
         data = {
-            "H_train": torch.randn(len(indices["train"]), 128),
+            "H_train": torch.randn(len(indices["train"]), 256),
             "y_train": torch.as_tensor([self.train_ds.targets[i] for i in indices["train"]], dtype=torch.long),
-            "H_validation": torch.randn(len(indices["validation"]), 128),
+            "H_validation": torch.randn(len(indices["validation"]), 256),
             "y_validation": torch.as_tensor([self.train_ds.targets[i] for i in indices["validation"]], dtype=torch.long),
-            "H_test": torch.randn(len(indices["test"]), 128),
+            "H_test": torch.randn(len(indices["test"]), 256),
             "y_test": torch.as_tensor([self.test_ds.targets[i] for i in indices["test"]], dtype=torch.long),
+            "training_summary": {
+                "selected_epoch": 1,
+                "selected_validation_loss": 1.0,
+                "selected_validation_accuracy": 10.0,
+            },
         }
 
         save_representation(path, data, metadata)
@@ -93,17 +105,23 @@ class TestCIFAR10Representation(unittest.TestCase):
         epochs = 2
         val_frac = 0.2
         metadata = build_metadata(
-            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac
+            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac,
+            batch_size=64, learning_rate=0.001, device="cpu",
         )
         path = representation_path(self.out_dir, seed=seed, epochs=epochs, validation_fraction=val_frac)
         indices = metadata["split_indices"]
         data = {
-            "H_train": torch.randn(len(indices["train"]), 128),
+            "H_train": torch.randn(len(indices["train"]), 256),
             "y_train": torch.as_tensor([self.train_ds.targets[i] for i in indices["train"]], dtype=torch.long),
-            "H_validation": torch.randn(len(indices["validation"]), 128),
+            "H_validation": torch.randn(len(indices["validation"]), 256),
             "y_validation": torch.as_tensor([self.train_ds.targets[i] for i in indices["validation"]], dtype=torch.long),
-            "H_test": torch.randn(len(indices["test"]), 128),
+            "H_test": torch.randn(len(indices["test"]), 256),
             "y_test": torch.as_tensor([self.test_ds.targets[i] for i in indices["test"]], dtype=torch.long),
+            "training_summary": {
+                "selected_epoch": 1,
+                "selected_validation_loss": 1.0,
+                "selected_validation_accuracy": 10.0,
+            },
         }
         save_representation(path, data, metadata)
 
@@ -121,17 +139,23 @@ class TestCIFAR10Representation(unittest.TestCase):
         epochs = 2
         val_frac = 0.2
         metadata = build_metadata(
-            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac
+            self.train_ds, self.test_ds, seed=seed, epochs=epochs, validation_fraction=val_frac,
+            batch_size=64, learning_rate=0.001, device="cpu",
         )
         path = representation_path(self.out_dir, seed=seed, epochs=epochs, validation_fraction=val_frac)
         indices = metadata["split_indices"]
         data = {
-            "H_train": torch.randn(len(indices["train"]), 128),
+            "H_train": torch.randn(len(indices["train"]), 256),
             "y_train": torch.as_tensor([self.train_ds.targets[i] for i in indices["train"]], dtype=torch.long),
-            "H_validation": torch.randn(len(indices["validation"]), 128),
+            "H_validation": torch.randn(len(indices["validation"]), 256),
             "y_validation": torch.as_tensor([self.train_ds.targets[i] for i in indices["validation"]], dtype=torch.long),
-            "H_test": torch.randn(len(indices["test"]), 128),
+            "H_test": torch.randn(len(indices["test"]), 256),
             "y_test": torch.as_tensor([self.test_ds.targets[i] for i in indices["test"]], dtype=torch.long),
+            "training_summary": {
+                "selected_epoch": 1,
+                "selected_validation_loss": 1.0,
+                "selected_validation_accuracy": 10.0,
+            },
         }
         saved = save_representation(path, data, metadata)
 

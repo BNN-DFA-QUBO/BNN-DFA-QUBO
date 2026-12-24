@@ -36,7 +36,7 @@ class TestCIFARBNN(unittest.TestCase):
     def test_feature_representation_dimensions(self):
         x = torch.randn(4, 3, 32, 32)
         features = self.model.extract_features(x)
-        self.assertEqual(features.shape, (4, 128), "Feature representation must be [B, 128]")
+        self.assertEqual(features.shape, (4, 256), "Feature representation must be [B, 256]")
 
         # Logits from features through fc2 must equal full forward pass
         logits_from_feats = self.model.fc2(features)
@@ -47,11 +47,11 @@ class TestCIFARBNN(unittest.TestCase):
     def test_parameter_count(self):
         # conv1: 32*3*3*3 + 32 = 896
         # conv2: 64*32*3*3 + 64 = 18496
-        # fc1: 128*64 + 128 = 8320
-        # fc2: 10*128 + 10 = 1290
-        # Total: 29002
+        # fc1: 256*1024 + 256 = 262400
+        # fc2: 10*256 + 10 = 2570
+        # Total: 284362
         total_params = sum(p.numel() for p in self.model.parameters())
-        self.assertEqual(total_params, 29002, "Expected 29,002 parameters in CIFAR_BNN")
+        self.assertEqual(total_params, 284362, "Expected 284,362 parameters in CIFAR_BNN")
 
     def test_ste_gradient_flow_and_parameter_update(self):
         x = torch.randn(2, 3, 32, 32)
